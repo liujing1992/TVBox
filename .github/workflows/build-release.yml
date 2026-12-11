@@ -1,0 +1,111 @@
+name: Build Release APK (manual)
+
+# 只在 Actions 页面点 Run workflow 时触发；push 不改文件不会自动编译
+on:
+  workflow_dispatch:
+    inputs:
+      aar_source:
+        description: 'aar 来源：secret 里配的 AAR_ARCHIVE_URL（私有 aar 打包地址）'
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: '成功后发布到 Releases（tag: oktv-latest）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: oktv-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: SDK 组件（compileSdk 37）
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --channel=3 "platforms;android-37.0" "platforms;android-36" "build-tools;37.0.0" "platform-tools"
+          test -f "$ANDROID_HOME/platforms/android-37.0/android.jar"
+
+      - name: 生成签名 keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/ci.jks" -alias ci \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass android123 -keypass android123 \
+            -dname "CN=OKTV CI,O=OKTV" >/dev/null
+          # storeFile 在 app/ 下解析，这里写绝对路径最稳
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          echo "storeFile=$RUNNER_TEMP/ci.jks" >> local.properties
+          echo "keyAlias=ci" >> local.properties
+          echo "storePassword=android123" >> local.properties
+          echo "签名已配置（本次构建临时 keystore，覆盖安装需卸载旧包）"
+
+      - name: 注入私有 media3 aar
+        if: inputs.aar_source
+        env:
+          AAR_URL: ${{ secrets.AAR_ARCHIVE_URL }}
+        run: |
+          if [ -z "$AAR_URL" ]; then
+            echo "::error::未配置 secret AAR_ARCHIVE_URL。5.9.3 依赖 20 个未公开的 media3 aar，无法从公开源构建。请提供打包好的 aar 压缩包地址。"
+            exit 1
+          fi
+          curl -fL --retry 3 -o "$RUNNER_TEMP/aars.zip" "$AAR_URL"
+          unzip -o "$RUNNER_TEMP/aars.zip" -d app/libs/
+          echo "=== 注入后 app/libs ==="; ls -la app/libs/
+
+      - name: 校验必需 aar
+        run: |
+          MISSING=0
+          for f in lib-mpvplayer-release.aar lib-decoder-ffmpeg-release.aar; do
+            if [ ! -f "app/libs/$f" ]; then echo "::error::缺少 $f"; MISSING=1; fi
+          done
+          [ "$MISSING" = "0" ] || exit 1
+          echo "必需 aar 就位"
+
+      - name: 构建（仅 :app，避开 nodejs/NDK）
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace --no-configuration-cache
+
+      - name: 收集 4 个 APK
+        id: apks
+        run: |
+          mkdir -p artifacts
+          find app/build/outputs/apk -name '*.apk' -type f -exec cp {} artifacts/ \;
+          ls -la artifacts/
+          COUNT=$(find artifacts -name '*.apk' | wc -l)
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          [ "$COUNT" -eq 4 ] || { echo "::error::期望 4 个 APK，实际 $COUNT"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oktv-release-apks
+          path: artifacts/*.apk
+          retention-days: 30
+
+      - name: 发布到 Releases
+        if: inputs.publish_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: oktv-latest
+          name: OK影视 去广告版（最新）
+          files: artifacts/*.apk
+          make_latest: true
